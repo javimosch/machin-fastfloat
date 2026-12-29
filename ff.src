@@ -1,0 +1,158 @@
+// ff.src — clean-room fast float parser: parallel byte-range workers parse
+// decimal floats straight off the mmap with zero copies. Correctly-rounded
+// for mantissas up to 17 digits and decimal exponents in [-22, 22]: the exact
+// mantissa is built as an integer, then a single IEEE multiply/divide by an
+// exactly-representable power of ten yields the correctly-rounded double.
+// CLI: machin-fastfloat <file> [serial]
+
+extern "c" { header "unistd.h" fn sysconf(i32) i64 }
+
+func isdig(c) {
+    return c >= 48 && c <= 57
+}
+
+// ffworker parses all floats whose line starts inside [lo, hi). Lines may
+// extend past hi; the worker owning the next range skips its partial head.
+func ffworker(inb, lo, hi, res, idx, done, pow10) {
+    i := lo
+    if lo > 0 {
+        pb := peek_u8(inb, lo - 1)
+        if pb != 32 && pb != 10 && pb != 9 && pb != 13 {
+            // mid-token start: the previous worker owns this token
+            for i < hi {
+                cb := peek_u8(inb, i)
+                if cb == 32 || cb == 10 || cb == 9 || cb == 13 { break }
+                i = i + 1
+            }
+        }
+    }
+    sum := 0.0
+    count := 0
+    for i < hi {
+        c := peek_u8(inb, i)
+        if c == 32 || c == 10 || c == 9 || c == 13 {
+            i = i + 1
+        } else {
+            neg := 0
+            if c == 45 { neg = 1; i = i + 1; c = peek_u8(inb, i) }
+            mant := 0
+            ndig := 0
+            exp10 := 0
+            for isdig(c) {
+                if ndig < 17 {
+                    mant = mant * 10 + (c - 48)
+                    ndig = ndig + 1
+                } else {
+                    exp10 = exp10 + 1
+                }
+                i = i + 1
+                c = peek_u8(inb, i)
+            }
+            if c == 46 {
+                i = i + 1
+                c = peek_u8(inb, i)
+                for isdig(c) {
+                    if ndig < 17 {
+                        mant = mant * 10 + (c - 48)
+                        ndig = ndig + 1
+                        exp10 = exp10 - 1
+                    }
+                    i = i + 1
+                    c = peek_u8(inb, i)
+                }
+            }
+            if c == 101 || c == 69 {
+                i = i + 1
+                c = peek_u8(inb, i)
+                eneg := 0
+                if c == 45 { eneg = 1; i = i + 1; c = peek_u8(inb, i) }
+                if c == 43 { i = i + 1; c = peek_u8(inb, i) }
+                e := 0
+                for isdig(c) {
+                    e = e * 10 + (c - 48)
+                    i = i + 1
+                    c = peek_u8(inb, i)
+                }
+                if eneg == 1 { exp10 = exp10 - e } else { exp10 = exp10 + e }
+            }
+            v := float(mant)
+            if exp10 < 0 {
+                ne := 0 - exp10
+                for ne > 22 {
+                    v = v / 1e22
+                    ne = ne - 22
+                }
+                v = v / peek_f64(pow10, ne * 8)
+            } else {
+                for exp10 > 22 {
+                    v = v * 1e22
+                    exp10 = exp10 - 22
+                }
+                if exp10 > 0 { v = v * peek_f64(pow10, exp10 * 8) }
+            }
+            if neg == 1 { v = 0.0 - v }
+            sum = sum + v
+            count = count + 1
+        }
+    }
+    poke_f64(res, idx * 16, sum)
+    poke_i64(res, idx * 16 + 8, count)
+    done <- idx
+}
+
+func main() {
+    argv := args()
+    if len(argv) < 2 {
+        eprintln("usage: machin-fastfloat <file> [serial]")
+        exit(2)
+    }
+    inb, insz := mmap_file(argv[1])
+    if inb == 0 || insz == 0 {
+        eprintln("machin-fastfloat: cannot read " + argv[1])
+        exit(1)
+    }
+    // exact powers of ten 10^0..10^22 (all exactly representable in f64)
+    pow10 := alloc(23 * 8)
+    pv := 1.0
+    pi := 0
+    for pi < 23 {
+        poke_f64(pow10, pi * 8, pv)
+        pv = pv * 10.0
+        pi = pi + 1
+    }
+
+    nw := int(sysconf(84))
+    if nw < 1 { nw = 1 }
+    if nw > 16 { nw = 16 }
+    if len(argv) > 2 { nw = 1 }
+    if insz < 1048576 { nw = 1 }
+
+    step := (insz + nw - 1) / nw
+    res := alloc(nw * 16)
+    done := make(chan int)
+    spawned := 0
+    wi := 0
+    for wi < nw {
+        lo := wi * step
+        if lo >= insz { break }
+        hi := lo + step
+        if hi > insz { hi = insz }
+        go ffworker(inb, lo, hi, res, wi, done, pow10)
+        spawned = spawned + 1
+        wi = wi + 1
+    }
+    got := 0
+    for got < spawned {
+        <-done
+        got = got + 1
+    }
+    total := 0.0
+    count := 0
+    wi = 0
+    for wi < spawned {
+        total = total + peek_f64(res, wi * 16)
+        count = count + int(peek_i64(res, wi * 16 + 8))
+        wi = wi + 1
+    }
+    println("count=" + str(count) + " sum=" + str(total) + " bits=" + str(f64_bits(total)))
+}
