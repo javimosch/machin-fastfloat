@@ -1,50 +1,74 @@
-// ff.src — clean-room fast float parser: parallel byte-range workers parse
-// decimal floats straight off the mmap with zero copies. Correctly-rounded
-// for mantissas up to 17 digits and decimal exponents in [-22, 22]: the exact
-// mantissa is built as an integer, then a single IEEE multiply/divide by an
-// exactly-representable power of ten yields the correctly-rounded double.
-// CLI: machin-fastfloat <file> [serial]
+// ff.src — clean-room float parser: parallel byte-range workers parse decimal
+// floats off the mmap. Fast path: when the digits form an integer <= 2^53 and
+// the decimal exponent is in [-22, 22], both operands are exact doubles, so one
+// IEEE multiply/divide is correctly rounded. Everything else (long mantissas,
+// large exponents, nan, inf, hex) goes to glibc strtod on a copy of the token.
+// A token that is not a number stops the program with an error.
+// CLI: machin-fastfloat <file> [serial|dump]   (dump: serial, prints each value's bits)
 
 extern "c" { header "unistd.h" fn sysconf(i32) i64 }
+
+extern "libc" { header "stdlib.h" fn strtod(ptr, ptr) f64 }
 
 func isdig(c) {
     return c >= 48 && c <= 57
 }
 
-// ffworker parses all floats whose line starts inside [lo, hi). Lines may
-// extend past hi; the worker owning the next range skips its partial head.
-func ffworker(inb, lo, hi, res, idx, done, pow10) {
-    i := lo
-    if lo > 0 {
-        pb := peek_u8(inb, lo - 1)
-        if pb != 32 && pb != 10 && pb != 9 && pb != 13 {
-            // mid-token start: the previous worker owns this token
-            for i < hi {
-                cb := peek_u8(inb, i)
-                if cb == 32 || cb == 10 || cb == 9 || cb == 13 { break }
-                i = i + 1
-            }
-        }
+func isws(c) {
+    return c == 32 || c == 10 || c == 9 || c == 13
+}
+
+// slowfloat parses the token inb[s:e] with strtod. ok is false unless strtod
+// consumes the whole token. scratch holds 8 bytes for endptr, then 504 for text.
+func slowfloat(inb, s, e, scratch) (v, ok) {
+    n := e - s
+    buf := scratch + 8
+    if n > 503 { buf = alloc(n + 1) }
+    k := 0
+    for k < n {
+        poke_u8(buf, k, peek_u8(inb, s + k))
+        k = k + 1
     }
+    poke_u8(buf, n, 0)
+    v = strtod(buf, scratch)
+    ok = peek_i64(scratch, 0) == buf + n
+    if n > 503 { free(buf) }
+    return v, ok
+}
+
+// ffworker parses all floats that start inside [lo, hi). A token may extend
+// past hi; the worker owning the next range skips it. The byte at end - 1 is
+// whitespace (see main), so no token here can run past the mapping.
+func ffworker(inb, lo, hi, res, idx, done, pow10, dump) {
+    i := lo
+    if lo > 0 && isws(peek_u8(inb, lo - 1)) == false {
+        for i < hi && isws(peek_u8(inb, i)) == false { i = i + 1 }
+    }
+    scratch := alloc(512)
     sum := 0.0
     count := 0
+    bad := 0
     for i < hi {
         c := peek_u8(inb, i)
-        if c == 32 || c == 10 || c == 9 || c == 13 {
+        if isws(c) {
             i = i + 1
         } else {
+            start := i
             neg := 0
             if c == 45 { neg = 1; i = i + 1; c = peek_u8(inb, i) }
             mant := 0
             ndig := 0
             exp10 := 0
+            seen := 0
+            slow := false
             for isdig(c) {
-                if ndig < 17 {
+                if ndig < 18 {
                     mant = mant * 10 + (c - 48)
-                    ndig = ndig + 1
+                    if mant > 0 { ndig = ndig + 1 }
                 } else {
-                    exp10 = exp10 + 1
+                    slow = true
                 }
+                seen = 1
                 i = i + 1
                 c = peek_u8(inb, i)
             }
@@ -52,11 +76,14 @@ func ffworker(inb, lo, hi, res, idx, done, pow10) {
                 i = i + 1
                 c = peek_u8(inb, i)
                 for isdig(c) {
-                    if ndig < 17 {
+                    if ndig < 18 {
                         mant = mant * 10 + (c - 48)
-                        ndig = ndig + 1
+                        if mant > 0 { ndig = ndig + 1 }
                         exp10 = exp10 - 1
+                    } else {
+                        slow = true
                     }
+                    seen = 1
                     i = i + 1
                     c = peek_u8(inb, i)
                 }
@@ -68,42 +95,46 @@ func ffworker(inb, lo, hi, res, idx, done, pow10) {
                 if c == 45 { eneg = 1; i = i + 1; c = peek_u8(inb, i) }
                 if c == 43 { i = i + 1; c = peek_u8(inb, i) }
                 e := 0
+                if isdig(c) == false { slow = true }
                 for isdig(c) {
-                    e = e * 10 + (c - 48)
+                    if e < 100000 { e = e * 10 + (c - 48) }
                     i = i + 1
                     c = peek_u8(inb, i)
                 }
                 if eneg == 1 { exp10 = exp10 - e } else { exp10 = exp10 + e }
             }
-            v := float(mant)
-            if exp10 < 0 {
-                ne := 0 - exp10
-                for ne > 22 {
-                    v = v / 1e22
-                    ne = ne - 22
+            v := 0.0
+            if slow == false && seen == 1 && isws(c) && mant <= 9007199254740992 && exp10 >= -22 && exp10 <= 22 {
+                v = float(mant)
+                if exp10 < 0 {
+                    v = v / peek_f64(pow10, (0 - exp10) * 8)
+                } else {
+                    if exp10 > 0 { v = v * peek_f64(pow10, exp10 * 8) }
                 }
-                v = v / peek_f64(pow10, ne * 8)
+                // multiply, not 0.0 - v: that would turn -0.0 into +0.0
+                if neg == 1 { v = v * -1.0 }
             } else {
-                for exp10 > 22 {
-                    v = v * 1e22
-                    exp10 = exp10 - 22
-                }
-                if exp10 > 0 { v = v * peek_f64(pow10, exp10 * 8) }
+                for isws(peek_u8(inb, i)) == false { i = i + 1 }
+                w, ok := slowfloat(inb, start, i, scratch)
+                if ok == false { bad = start + 1; break }
+                v = w
             }
-            if neg == 1 { v = 0.0 - v }
+            if dump { println(str(f64_bits(v))) }
             sum = sum + v
             count = count + 1
         }
     }
-    poke_f64(res, idx * 16, sum)
-    poke_i64(res, idx * 16 + 8, count)
+    free(scratch)
+    poke_f64(res, idx * 24, sum)
+    poke_i64(res, idx * 24 + 8, count)
+    poke_i64(res, idx * 24 + 16, bad)
     done <- idx
 }
 
 func main() {
     argv := args()
     if len(argv) < 2 {
-        eprintln("usage: machin-fastfloat <file> [serial]")
+        eprintln("usage: machin-fastfloat <file> [serial|dump]")
         exit(2)
     }
     inb, insz := mmap_file(argv[1])
@@ -126,18 +157,24 @@ func main() {
     if nw > 16 { nw = 16 }
     if len(argv) > 2 { nw = 1 }
     if insz < 1048576 { nw = 1 }
+    dump := len(argv) > 2 && argv[2] == "dump"
 
-    step := (insz + nw - 1) / nw
-    res := alloc(nw * 16)
+    // Workers stop after the last whitespace byte, so they never read past the
+    // mapping. A final token with no trailing whitespace is parsed below.
+    end := insz
+    for end > 0 && isws(peek_u8(inb, end - 1)) == false { end = end - 1 }
+
+    step := (end + nw - 1) / nw
+    res := alloc(nw * 24)
     done := make(chan int)
     spawned := 0
     wi := 0
     for wi < nw {
         lo := wi * step
-        if lo >= insz { break }
+        if lo >= end { break }
         hi := lo + step
-        if hi > insz { hi = insz }
-        go ffworker(inb, lo, hi, res, wi, done, pow10)
+        if hi > end { hi = end }
+        go ffworker(inb, lo, hi, res, wi, done, pow10, dump)
         spawned = spawned + 1
         wi = wi + 1
     }
@@ -148,11 +185,28 @@ func main() {
     }
     total := 0.0
     count := 0
+    bad := 0
     wi = 0
     for wi < spawned {
-        total = total + peek_f64(res, wi * 16)
-        count = count + int(peek_i64(res, wi * 16 + 8))
+        total = total + peek_f64(res, wi * 24)
+        count = count + int(peek_i64(res, wi * 24 + 8))
+        b := int(peek_i64(res, wi * 24 + 16))
+        if b > 0 && bad == 0 { bad = b }
         wi = wi + 1
+    }
+    if end < insz && bad == 0 {
+        v, ok := slowfloat(inb, end, insz, alloc(512))
+        if ok {
+            if dump { println(str(f64_bits(v))) }
+            total = total + v
+            count = count + 1
+        } else {
+            bad = end + 1
+        }
+    }
+    if bad > 0 {
+        eprintln("machin-fastfloat: not a number at byte " + str(bad - 1))
+        exit(1)
     }
     println("count=" + str(count) + " sum=" + str(total) + " bits=" + str(f64_bits(total)))
 }
