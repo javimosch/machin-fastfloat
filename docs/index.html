@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>machin-fastfloat — clean-room fast float parser in MFL</title>
+<title>machin-fastfloat — fast float parser in MFL</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<meta property="og:title" content="machin-fastfloat — clean-room fast float parser in MFL">
-<meta property="og:description" content="Bit-exact vs fast_float/strtod. 4-5x faster than fast_float with parallel mmap workers. Honest numbers vs Blood's 1.40x claim.">
+<meta property="og:title" content="machin-fastfloat — fast float parser in MFL">
+<meta property="og:description" content="Float parser in MFL, checked against CPython float(). On one core Blood is faster on map coordinates and near-halfway inputs, and about tied on long mantissas.">
 <meta property="og:image" content="https://javimosch.github.io/machin-fastfloat/og.png">
 <style>
 body{background:#0a0c10;color:#e6edf3;font-family:ui-monospace,Menlo,Consolas,monospace;max-width:820px;margin:0 auto;padding:48px 24px;line-height:1.6}
@@ -32,31 +32,33 @@ pre{color:#e6edf3}
 <img src="icon.svg" alt="machin-fastfloat icon">
 <div>
 <h1>machin-fastfloat</h1>
-<div class="sub">clean-room fast float parser written in <a href="https://github.com/javimosch/machin">machin</a> (MFL)</div>
+<div class="sub">fast float parser written in <a href="https://github.com/javimosch/machin">machin</a> (MFL)</div>
 </div>
 </header>
 
 <div class="panel">
-<b>Benchmark — honest numbers vs the Blood claim.</b>
+<b>Benchmark.</b>
 <a href="https://blood-lang.org/">Blood</a> claims <b>1.40× faster than fast_float</b> parsing map coordinates with identical results.
-Corpus: 8M floats (81.2 MB), pve2 CT 203 (i5-13400T, quiet).
+i5-13400T (shared machine), <code>gcc -O2</code>, median of 21, same work on every side.
 <table>
-<tr><th>implementation</th><th>time</th><th>results</th></tr>
-<tr><td>strtod</td><td>658ms</td><td>baseline bits</td></tr>
-<tr><td>fast_float (1 thread)</td><td>130ms</td><td>identical bits</td></tr>
-<tr><td>machin serial</td><td>145ms</td><td><b>bit-identical</b></td></tr>
-<tr><td><b>machin parallel ×8</b></td><td><b>~30ms</b></td><td>bit-identical values</td></tr>
+<tr><th>one core</th><th>machin</th><th>Blood</th><th>fast_float</th></tr>
+<tr><td>map coordinates (8M values)</td><td>147 ms</td><td>123 ms</td><td>138 ms</td></tr>
+<tr><td>long mantissas (2M values)</td><td>45 ms</td><td>42 ms</td><td>38 ms</td></tr>
+<tr><td>near-halfway (500k values)</td><td>79 ms</td><td>33 ms</td><td>42 ms</td></tr>
 </table>
-<p>single-threaded: <span class="lose">slightly behind fast_float</span> — the 1.40× claim stands there.
-parallel batch parsing: <span class="win">~4.3–5.6× faster than fast_float</span> — cleared 3× over if parallelism is fair game.</p>
+<p><span class="lose">We do not beat Blood or fast_float on one core.</span> Against Blood, long mantissas changed sides
+between repeat runs (0.91× to 1.07×): a tie.</p>
+<p>On 8 logical CPUs, against a threaded fast_float harness of ours: map coordinates 35 vs 39-41 ms and long
+mantissas 15 vs 15-17 ms (ranges overlap), near-halfway 26 vs 19 ms. Blood has no parallel float program.</p>
 </div>
 
 <div class="panel">
 <b>How it's built</b>
 <ol>
-<li>mmap input, zero copies; byte-range workers hand off straddling tokens with one-token lookback</li>
-<li>integer mantissa (≤17 digits) + single IEEE multiply/divide by an exactly-representable power of ten — correctly rounded, bit-exact vs strtod/fast_float</li>
-<li>no regex, no per-token allocation; peak RSS ≈ input size</li>
+<li>mmap input; workers scan byte ranges</li>
+<li>digits up to 2^53 with exponent in [-22, 22]: one IEEE multiply or divide; otherwise Eisel-Lemire, ported from <a href="https://github.com/fastfloat/fast_float">fast_float</a> (MIT)</li>
+<li>the rest goes to glibc <code>strtod</code>; a token that is not a number stops with an error</li>
+<li>no regex</li>
 </ol>
 </div>
 
@@ -64,7 +66,7 @@ parallel batch parsing: <span class="win">~4.3–5.6× faster than fast_float</s
 <b>Use</b>
 <pre>./build.sh
 machin-fastfloat coords.txt          # parallel parse, count+sum+bits
-machin-fastfloat coords.txt serial   # single-thread, exact serial-order sum</pre>
+machin-fastfloat coords.txt serial   # single-thread, serial-order sum</pre>
 </div>
 
 <footer>

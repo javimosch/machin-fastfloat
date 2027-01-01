@@ -1,6 +1,6 @@
 # machin-fastfloat
 
-Clean-room fast float parser written in [machin](https://github.com/javimosch/machin) (MFL), benchmarked against Blood's claim of **1.40× faster than fast_float** at parsing map coordinates with identical results.
+Fast float parser, independent of Blood's source, written in [machin](https://github.com/javimosch/machin) (MFL), benchmarked against Blood's claim of **1.40× faster than fast_float** at parsing map coordinates with identical results.
 
 ```
 ./build.sh
@@ -9,7 +9,7 @@ machin-fastfloat coords.txt   # parse all floats, print count+sum
 
 ## Benchmark
 
-i5-13400T, `gcc -O2`, median of 21, ms. Single core does the same work on every side (xor and wrapping sum of the value bits).
+i5-13400T, `gcc -O2`, median of 21, ms, on a shared machine. Single core does the same work on every side (xor and wrapping sum of the value bits).
 
 | one core | machin | Blood | fast_float (clang, mmap) | Blood over machin |
 |---|---:|---:|---:|---:|
@@ -17,12 +17,14 @@ i5-13400T, `gcc -O2`, median of 21, ms. Single core does the same work on every 
 | `floats.txt` (2M values) | 45 | 42 | 38 | 1.07x |
 | `floats_hard.txt` (500k values) | 79 | 33 | 42 | 2.39x |
 
-**Blood is faster on all three**, and so is fast_float on all three. We do not beat Blood's 1.40x claim over fast_float.
+Three repeat runs (21 to 41 rounds, load 3.5 to 7) gave Blood over machin 1.03x to 1.17x on coordinates and 2.1x to 2.4x on `floats_hard.txt`. On `floats.txt` it ranged from 0.91x (machin ahead) to 1.07x: **treat it as a tie**. fast_float was faster than machin on all three in every run. **We do not beat Blood, and we do not beat fast_float.**
 
-| 8 logical CPUs (no Blood parallel program) | machin | threaded fast_float (gcc / clang) |
+The fixes cost speed: on the shipped program the previous, incorrect parser was about 10% faster on map coordinates and about 4x faster on `floats_hard.txt`.
+
+| 8 logical CPUs (no Blood parallel program) | machin | threaded fast_float harness of ours (gcc / clang) |
 |---|---:|---:|
 | map coordinates | 35 | 39 / 41 (ranges overlap) |
-| `floats.txt` | 17 | 15 / 17 (ranges overlap) |
+| `floats.txt` | 15 | 15 / 17 (ranges overlap) |
 | `floats_hard.txt` | 26 | 19 / 19 |
 
 ## How it works
