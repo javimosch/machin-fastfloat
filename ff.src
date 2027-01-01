@@ -1,14 +1,21 @@
-// ff.src — clean-room float parser: parallel byte-range workers parse decimal
-// floats off the mmap. Fast path: when the digits form an integer <= 2^53 and
-// the decimal exponent is in [-22, 22], both operands are exact doubles, so one
-// IEEE multiply/divide is correctly rounded. Everything else (long mantissas,
-// large exponents, nan, inf, hex) goes to glibc strtod on a copy of the token.
+// ff.src — float parser: parallel byte-range workers parse decimal floats off
+// the mmap, three tiers, all correctly rounded:
+//  1. digits <= 2^53 and decimal exponent in [-22, 22]: both operands are exact
+//     doubles, so one IEEE multiply/divide is correctly rounded.
+//  2. otherwise Eisel-Lemire (eisel below, ported from fast_float) on the first
+//     19 significant digits w; if digits were dropped, w and w+1 must agree.
+//  3. the rest (they disagree, nan, inf, hex, leading +) goes to glibc strtod.
 // A token that is not a number stops the program with an error.
+// Build: ./build.sh (compiles ff.src + pow5.src). Not usable with --safe:
+// tier 2 relies on wrapping 64-bit multiplication.
 // CLI: machin-fastfloat <file> [serial|dump]   (dump: serial, prints each value's bits)
 
 extern "c" { header "unistd.h" fn sysconf(i32) i64 }
 
 extern "libc" { header "stdlib.h" fn strtod(ptr, ptr) f64 }
+
+// leading zero count of a non-zero 64-bit word (compiler builtin)
+extern "builtin" { header "stdint.h" fn __builtin_clzll(i64) i32 }
 
 func isdig(c) {
     return c >= 48 && c <= 57
@@ -16,6 +23,47 @@ func isdig(c) {
 
 func isws(c) {
     return c == 32 || c == 10 || c == 9 || c == 13
+}
+
+// eisel returns the bits of the double nearest to w * 10^q (w unsigned, sign
+// not included). Ported from fast_float's compute_float, MIT, see
+// LICENSE-fast_float. t is the pow5table() memory.
+func eisel(w, q, t) (bits) {
+    if w == 0 || q < -342 { return 0 }
+    if q > 308 { return 0x7ff0000000000000 }
+    lz := int(__builtin_clzll(w))
+    w = w << lz
+    at := (q + 342) * 16
+    k := peek_i64(t, at)
+    hi := umulh(w, k)
+    lo := w * k
+    // the top 55 bits are not settled yet: add the next 64 bits of 5^q
+    if (hi & 511) == 511 {
+        more := umulh(w, peek_i64(t, at + 8))
+        lo = lo + more
+        if ult(lo, more) { hi = hi + 1 }
+    }
+    upper := ushr(hi, 63)
+    shift := upper + 9
+    m := ushr(hi, shift)
+    p2 := ((217706 * q) >> 16) + 63 + upper - lz + 1023
+    if p2 <= 0 {
+        // subnormal
+        if 1 - p2 >= 64 { return 0 }
+        m = ushr(m, 1 - p2)
+        m = m + (m & 1)
+        return m >> 1
+    }
+    // exactly half way between two doubles: round to even
+    if ult(lo, 2) && q >= -4 && q <= 23 && (m & 3) == 1 && (m << shift) == hi { m = m - 1 }
+    m = m + (m & 1)
+    m = m >> 1
+    if m >= 0x20000000000000 {
+        m = 0x10000000000000
+        p2 = p2 + 1
+    }
+    if p2 >= 2047 { return 0x7ff0000000000000 }
+    return (m & 0xfffffffffffff) | (p2 << 52)
 }
 
 // slowfloat parses the token inb[s:e] with strtod. ok is false unless strtod
@@ -39,7 +87,7 @@ func slowfloat(inb, s, e, scratch) (v, ok) {
 // ffworker parses all floats that start inside [lo, hi). A token may extend
 // past hi; the worker owning the next range skips it. The byte at end - 1 is
 // whitespace (see main), so no token here can run past the mapping.
-func ffworker(inb, lo, hi, res, idx, done, pow10, dump) {
+func ffworker(inb, lo, hi, res, idx, done, pow10, pow5, dump) {
     i := lo
     if lo > 0 && isws(peek_u8(inb, lo - 1)) == false {
         for i < hi && isws(peek_u8(inb, i)) == false { i = i + 1 }
@@ -60,13 +108,15 @@ func ffworker(inb, lo, hi, res, idx, done, pow10, dump) {
             ndig := 0
             exp10 := 0
             seen := 0
-            slow := false
+            trunc := false
+            ebad := false
             for isdig(c) {
-                if ndig < 18 {
+                if ndig < 19 {
                     mant = mant * 10 + (c - 48)
-                    if mant > 0 { ndig = ndig + 1 }
+                    if mant != 0 { ndig = ndig + 1 }
                 } else {
-                    slow = true
+                    if c != 48 { trunc = true }
+                    exp10 = exp10 + 1
                 }
                 seen = 1
                 i = i + 1
@@ -76,12 +126,12 @@ func ffworker(inb, lo, hi, res, idx, done, pow10, dump) {
                 i = i + 1
                 c = peek_u8(inb, i)
                 for isdig(c) {
-                    if ndig < 18 {
+                    if ndig < 19 {
                         mant = mant * 10 + (c - 48)
-                        if mant > 0 { ndig = ndig + 1 }
+                        if mant != 0 { ndig = ndig + 1 }
                         exp10 = exp10 - 1
                     } else {
-                        slow = true
+                        if c != 48 { trunc = true }
                     }
                     seen = 1
                     i = i + 1
@@ -95,29 +145,43 @@ func ffworker(inb, lo, hi, res, idx, done, pow10, dump) {
                 if c == 45 { eneg = 1; i = i + 1; c = peek_u8(inb, i) }
                 if c == 43 { i = i + 1; c = peek_u8(inb, i) }
                 e := 0
-                if isdig(c) == false { slow = true }
+                if isdig(c) == false { ebad = true }
                 for isdig(c) {
                     if e < 100000 { e = e * 10 + (c - 48) }
                     i = i + 1
                     c = peek_u8(inb, i)
                 }
+                // a clamped exponent could be cancelled by the digit count
+                if e >= 100000 { ebad = true }
                 if eneg == 1 { exp10 = exp10 - e } else { exp10 = exp10 + e }
             }
             v := 0.0
-            if slow == false && seen == 1 && isws(c) && mant <= 9007199254740992 && exp10 >= -22 && exp10 <= 22 {
-                v = float(mant)
-                if exp10 < 0 {
-                    v = v / peek_f64(pow10, (0 - exp10) * 8)
+            slow := ebad || seen == 0 || isws(c) == false
+            if slow == false {
+                if trunc == false && ult(mant, 9007199254740993) && exp10 >= -22 && exp10 <= 22 {
+                    v = float(mant)
+                    if exp10 < 0 {
+                        v = v / peek_f64(pow10, (0 - exp10) * 8)
+                    } else {
+                        if exp10 > 0 { v = v * peek_f64(pow10, exp10 * 8) }
+                    }
+                    // multiply, not 0.0 - v: that would turn -0.0 into +0.0
+                    if neg == 1 { v = v * -1.0 }
                 } else {
-                    if exp10 > 0 { v = v * peek_f64(pow10, exp10 * 8) }
+                    vb := eisel(mant, exp10, pow5)
+                    // dropped digits: the value is between w and w + 1
+                    if trunc && eisel(mant + 1, exp10, pow5) != vb {
+                        slow = true
+                    } else {
+                        v = f64_from_bits(vb | (neg << 63))
+                    }
                 }
-                // multiply, not 0.0 - v: that would turn -0.0 into +0.0
-                if neg == 1 { v = v * -1.0 }
-            } else {
+            }
+            if slow {
                 for isws(peek_u8(inb, i)) == false { i = i + 1 }
-                w, ok := slowfloat(inb, start, i, scratch)
+                x, ok := slowfloat(inb, start, i, scratch)
                 if ok == false { bad = start + 1; break }
-                v = w
+                v = x
             }
             if dump { println(str(f64_bits(v))) }
             sum = sum + v
@@ -152,6 +216,8 @@ func main() {
         pi = pi + 1
     }
 
+    pow5 := pow5table()
+
     nw := int(sysconf(84))
     if nw < 1 { nw = 1 }
     if nw > 16 { nw = 16 }
@@ -174,7 +240,7 @@ func main() {
         if lo >= end { break }
         hi := lo + step
         if hi > end { hi = end }
-        go ffworker(inb, lo, hi, res, wi, done, pow10, dump)
+        go ffworker(inb, lo, hi, res, wi, done, pow10, pow5, dump)
         spawned = spawned + 1
         wi = wi + 1
     }
